@@ -37,13 +37,21 @@ where
     T: Serialize,
 {
     let encoded = serde_json::to_vec(payload)?;
-    if encoded.is_empty() || encoded.len() > MAX_PACKET_BYTES {
-        bail!("response payload size out of range: {}", encoded.len());
+    write_packet_bytes(stream, &encoded).await
+}
+
+pub async fn write_packet_bytes(
+    stream: &mut (impl AsyncWrite + Unpin),
+    payload: &[u8],
+) -> Result<()> {
+    let encoded_len = payload.len();
+    if encoded_len == 0 || encoded_len > MAX_PACKET_BYTES {
+        bail!("response payload size out of range: {encoded_len}");
     }
 
-    let len = u32::try_from(encoded.len()).map_err(|_| anyhow!("payload too large"))?;
+    let len = u32::try_from(encoded_len).map_err(|_| anyhow!("payload too large"))?;
     stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(&encoded).await?;
+    stream.write_all(payload).await?;
     Ok(())
 }
 

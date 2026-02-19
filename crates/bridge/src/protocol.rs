@@ -22,24 +22,19 @@ pub struct PacketRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PacketRequestTool {
-    #[serde(default)]
-    pub function: Option<PacketRequestFunction>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub parameters: Option<Value>,
+    #[serde(rename = "type")]
+    pub tool_type: String,
+    pub function: PacketRequestFunction,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PacketRequestFunction {
+    pub name: String,
     #[serde(default)]
-    pub name: Option<String>,
+    pub description: String,
+    pub parameters: Value,
     #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub parameters: Option<Value>,
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -105,6 +100,13 @@ pub struct PacketUsage {
 
 pub async fn process_packet(raw: &[u8], registry: &ProviderRegistry) -> Result<PacketResponse> {
     let request: PacketRequest = serde_json::from_slice(raw).context("invalid request JSON")?;
+    process_request(request, registry).await
+}
+
+pub async fn process_request(
+    request: PacketRequest,
+    registry: &ProviderRegistry,
+) -> Result<PacketResponse> {
     if request.messages.is_empty() {
         bail!("request missing messages");
     }
@@ -120,7 +122,7 @@ pub async fn process_packet(raw: &[u8], registry: &ProviderRegistry) -> Result<P
 
     let upstream = resolve_registry_provider(registry, provider_hint.as_deref(), &model)?;
     let messages = values_to_chat_messages(&request.messages);
-    let tools = normalize_request_tools(&request.tools);
+    let tools = request_tools_to_provider_tools(&request.tools);
     let completion = upstream
         .complete(&messages, &tools)
         .await
@@ -141,33 +143,25 @@ fn resolve_provider_and_model(
     explicit_provider: Option<&str>,
     model: &str,
 ) -> Result<(Option<String>, String)> {
-    let raw_model = model.trim();
-    if raw_model.is_empty() {
+    if model.is_empty() {
         bail!("request missing model");
     }
 
     if let Some(provider_name) = explicit_provider {
-        let provider = normalize_provider_name(provider_name);
-        if provider.is_empty() {
+        if provider_name.is_empty() {
             bail!("provider cannot be empty");
         }
-        return Ok((Some(provider), raw_model.to_string()));
+        return Ok((Some(provider_name.to_string()), model.to_string()));
     }
 
-    if let Some((prefix, model_id)) = raw_model.split_once("::") {
-        let provider = normalize_provider_name(prefix);
-        let model_id = model_id.trim();
-        if provider.is_empty() || model_id.is_empty() {
+    if let Some((prefix, model_id)) = model.split_once("::") {
+        if prefix.is_empty() || model_id.is_empty() {
             bail!("invalid provider routing model: {model}");
         }
-        return Ok((Some(provider), model_id.to_string()));
+        return Ok((Some(prefix.to_string()), model_id.to_string()));
     }
 
-    Ok((None, raw_model.to_string()))
-}
-
-fn normalize_provider_name(value: &str) -> String {
-    value.trim().to_ascii_lowercase()
+    Ok((None, model.to_string()))
 }
 
 fn resolve_registry_provider(
@@ -175,7 +169,7 @@ fn resolve_registry_provider(
     provider_hint: Option<&str>,
     model: &str,
 ) -> Result<Arc<dyn LlmProvider>> {
-    let raw = raw_model_id(model).trim();
+    let raw = raw_model_id(model);
     if raw.is_empty() {
         bail!("request missing model");
     }
@@ -193,32 +187,15 @@ fn resolve_registry_provider(
     })
 }
 
-fn normalize_request_tools(tools: &[PacketRequestTool]) -> Vec<Value> {
+fn request_tools_to_provider_tools(tools: &[PacketRequestTool]) -> Vec<Value> {
     tools
         .iter()
-        .filter_map(|tool| {
-            let function = tool.function.as_ref();
-            let name = function
-                .and_then(|f| f.name.as_deref())
-                .or(tool.name.as_deref())
-                .map(str::trim)
-                .filter(|name| !name.is_empty())?;
-
-            let description = function
-                .and_then(|f| f.description.as_deref())
-                .or(tool.description.as_deref())
-                .unwrap_or("");
-
-            let parameters = function
-                .and_then(|f| f.parameters.clone())
-                .or_else(|| tool.parameters.clone())
-                .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
-
-            Some(serde_json::json!({
-                "name": name,
-                "description": description,
-                "parameters": parameters,
-            }))
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.function.name.as_str(),
+                "description": tool.function.description.as_str(),
+                "parameters": tool.function.parameters.clone(),
+            })
         })
         .collect()
 }
@@ -273,8 +250,8 @@ mod tests {
     use tokio_stream::iter;
 
     use super::{
-        PacketPayload, PacketRequestTool, PacketResponse, normalize_request_tools, process_packet,
-        resolve_provider_and_model,
+        PacketPayload, PacketRequestTool, PacketResponse, process_packet,
+        request_tools_to_provider_tools, resolve_provider_and_model,
     };
 
     struct TestProvider {
@@ -346,19 +323,19 @@ mod tests {
 
     #[test]
     fn resolve_provider_and_model_prefers_explicit_provider() {
-        let resolved = resolve_provider_and_model(Some(" OpenAI "), "gpt-5.2").unwrap();
+        let resolved = resolve_provider_and_model(Some("openai"), "gpt-5.2").unwrap();
         assert_eq!(resolved.0.as_deref(), Some("openai"));
         assert_eq!(resolved.1, "gpt-5.2");
     }
 
     #[test]
     fn resolve_provider_and_model_rejects_empty_model() {
-        let err = resolve_provider_and_model(None, "   ").unwrap_err();
+        let err = resolve_provider_and_model(None, "").unwrap_err();
         assert!(err.to_string().contains("request missing model"));
     }
 
     #[test]
-    fn normalize_request_tools_accepts_function_and_flat_shape() {
+    fn request_tools_to_provider_tools_accepts_function_shape() {
         let tools: Vec<PacketRequestTool> = serde_json::from_value(serde_json::json!([
             {
                 "type": "function",
@@ -369,22 +346,19 @@ mod tests {
                 }
             },
             {
-                "name": "noop",
-                "parameters": {"type": "object", "properties": {}}
-            },
-            {
                 "type": "function",
                 "function": {
-                    "parameters": {"type": "object"}
+                    "name": "noop",
+                    "parameters": {"type": "object", "properties": {}}
                 }
             }
         ]))
         .unwrap();
 
-        let normalized = normalize_request_tools(&tools);
-        assert_eq!(normalized.len(), 2);
-        assert_eq!(normalized[0]["name"], "echo");
-        assert_eq!(normalized[1]["name"], "noop");
+        let provider_tools = request_tools_to_provider_tools(&tools);
+        assert_eq!(provider_tools.len(), 2);
+        assert_eq!(provider_tools[0]["name"], "echo");
+        assert_eq!(provider_tools[1]["name"], "noop");
     }
 
     #[test]

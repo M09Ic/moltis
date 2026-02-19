@@ -3,11 +3,19 @@ edition.workspace = true
 name              = "moltis-bridge"
 version.workspace = true
 
+[features]
+default          = ["codec-json", "transport-tcp", "transport-in-memory"]
+codec-json       = []
+codec-protobuf = ["dep:prost"]
+transport-in-memory = []
+transport-tcp = []
+
 [dependencies]
 anyhow             = { workspace = true }
 async-trait        = { workspace = true }
 moltis-agents      = { default-features = false, features = ["provider-openai"], path = "../agents" }
 moltis-config      = { workspace = true }
+prost              = { optional = true, workspace = true }
 serde              = { features = ["derive"], workspace = true }
 serde_json         = { workspace = true }
 tokio              = { workspace = true }

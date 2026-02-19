@@ -15,8 +15,18 @@ use super::openai_compat::to_openai_tools;
 use crate::model::{ChatMessage, CompletionResponse, LlmProvider, StreamEvent, ToolCall, Usage};
 
 const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
+const PACKET_JSON_SCHEME: &str = "packet+json://";
+const PACKET_PROTOBUF_SCHEME: &str = "packet+protobuf://";
+const PACKET_PROTO_SCHEME: &str = "packet+proto://";
 const PACKET_SCHEME: &str = "packet://";
 const STREAMING_NOT_IMPLEMENTED: &str = "bridge streaming is not implemented";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeWireCodec {
+    Json,
+    #[cfg(feature = "provider-bridge-protobuf")]
+    Protobuf,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeRequest {
@@ -125,12 +135,12 @@ pub struct TcpBridgeTransport;
 #[async_trait]
 impl BridgeTransport for TcpBridgeTransport {
     async fn request(&self, endpoint: &str, payload: &BridgeRequest) -> Result<BridgeResponse> {
-        let socket_addr = normalize_socket_addr(endpoint)?;
+        let (codec, socket_addr) = parse_endpoint(endpoint)?;
         let mut stream = TcpStream::connect(&socket_addr)
             .await
             .map_err(|err| anyhow!("failed to connect bridge endpoint {socket_addr}: {err}"))?;
 
-        let encoded = serde_json::to_vec(payload)?;
+        let encoded = encode_bridge_request(payload, codec)?;
         if encoded.is_empty() || encoded.len() > MAX_PACKET_BYTES {
             bail!(
                 "bridge request payload size out of range: {} bytes",
@@ -151,7 +161,7 @@ impl BridgeTransport for TcpBridgeTransport {
 
         let mut response = vec![0u8; response_len];
         stream.read_exact(&mut response).await?;
-        Ok(serde_json::from_slice(&response)?)
+        decode_bridge_response(codec, &response)
     }
 }
 
@@ -209,45 +219,73 @@ fn bridge_request_tools(tools: &[serde_json::Value]) -> Vec<BridgeRequestTool> {
         .collect()
 }
 
-fn normalize_socket_addr(endpoint: &str) -> Result<String> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() {
+fn parse_endpoint(endpoint: &str) -> Result<(BridgeWireCodec, String)> {
+    if endpoint.is_empty() {
         bail!("bridge endpoint cannot be empty");
     }
 
-    let host_port = trimmed
-        .strip_prefix(PACKET_SCHEME)
-        .unwrap_or(trimmed)
-        .trim();
+    let (codec, host_port) = if let Some(value) = endpoint.strip_prefix(PACKET_JSON_SCHEME) {
+        (BridgeWireCodec::Json, value)
+    } else if let Some(value) = endpoint.strip_prefix(PACKET_PROTOBUF_SCHEME) {
+        #[cfg(feature = "provider-bridge-protobuf")]
+        {
+            (BridgeWireCodec::Protobuf, value)
+        }
+        #[cfg(not(feature = "provider-bridge-protobuf"))]
+        {
+            let _ = value;
+            bail!(
+                "protobuf bridge codec is not enabled; rebuild with `moltis-agents/provider-bridge-protobuf`"
+            );
+        }
+    } else if let Some(value) = endpoint.strip_prefix(PACKET_PROTO_SCHEME) {
+        #[cfg(feature = "provider-bridge-protobuf")]
+        {
+            (BridgeWireCodec::Protobuf, value)
+        }
+        #[cfg(not(feature = "provider-bridge-protobuf"))]
+        {
+            let _ = value;
+            bail!(
+                "protobuf bridge codec is not enabled; rebuild with `moltis-agents/provider-bridge-protobuf`"
+            );
+        }
+    } else if let Some(value) = endpoint.strip_prefix(PACKET_SCHEME) {
+        (BridgeWireCodec::Json, value)
+    } else {
+        bail!("unsupported bridge endpoint scheme: {endpoint}")
+    };
+
     if host_port.is_empty() {
         bail!("invalid bridge endpoint: {endpoint}");
     }
-    Ok(host_port.to_string())
+    Ok((codec, host_port.to_string()))
+}
+
+fn encode_bridge_request(payload: &BridgeRequest, codec: BridgeWireCodec) -> Result<Vec<u8>> {
+    match codec {
+        BridgeWireCodec::Json => Ok(serde_json::to_vec(payload)?),
+        #[cfg(feature = "provider-bridge-protobuf")]
+        BridgeWireCodec::Protobuf => protobuf::encode_request(payload),
+    }
+}
+
+fn decode_bridge_response(codec: BridgeWireCodec, raw: &[u8]) -> Result<BridgeResponse> {
+    match codec {
+        BridgeWireCodec::Json => Ok(serde_json::from_slice(raw)?),
+        #[cfg(feature = "provider-bridge-protobuf")]
+        BridgeWireCodec::Protobuf => protobuf::decode_response(raw),
+    }
 }
 
 fn error_message_from_payload(payload: &BridgeErrorBody) -> Option<String> {
     match payload {
-        BridgeErrorBody::Message { message } => {
-            let message = message.trim();
-            if message.is_empty() {
-                None
-            } else {
-                Some(message.to_string())
-            }
-        },
-        BridgeErrorBody::Text(message) => {
-            let message = message.trim();
-            if message.is_empty() {
-                None
-            } else {
-                Some(message.to_string())
-            }
-        },
+        BridgeErrorBody::Message { message } => (!message.is_empty()).then(|| message.clone()),
+        BridgeErrorBody::Text(message) => (!message.is_empty()).then(|| message.clone()),
         BridgeErrorBody::Json(value) => {
             if let Some(message) = value
                 .get("message")
                 .and_then(serde_json::Value::as_str)
-                .map(str::trim)
                 .filter(|message| !message.is_empty())
             {
                 return Some(message.to_string());
@@ -266,8 +304,7 @@ fn parse_tool_calls(message: &BridgeAssistantMessage) -> Vec<ToolCall> {
         .tool_calls
         .iter()
         .filter_map(|tool_call| {
-            let name = tool_call.function.name.trim();
-            if name.is_empty() {
+            if tool_call.function.name.is_empty() {
                 return None;
             }
 
@@ -275,7 +312,7 @@ fn parse_tool_calls(message: &BridgeAssistantMessage) -> Vec<ToolCall> {
                 .unwrap_or_else(|_| serde_json::json!({}));
             Some(ToolCall {
                 id: tool_call.id.clone(),
-                name: name.to_string(),
+                name: tool_call.function.name.clone(),
                 arguments,
             })
         })
@@ -306,6 +343,247 @@ fn completion_response_from_payload(
     })
 }
 
+#[cfg(feature = "provider-bridge-protobuf")]
+mod protobuf {
+    use anyhow::{Context, Result, anyhow};
+    use prost::Message;
+
+    use super::*;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeRequestPb {
+        #[prost(string, tag = "1")]
+        model: String,
+        #[prost(string, repeated, tag = "2")]
+        messages_json: Vec<String>,
+        #[prost(message, repeated, tag = "3")]
+        tools: Vec<BridgeRequestToolPb>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeRequestToolPb {
+        #[prost(string, tag = "1")]
+        tool_type: String,
+        #[prost(message, optional, tag = "2")]
+        function: Option<BridgeRequestFunctionPb>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeRequestFunctionPb {
+        #[prost(string, tag = "1")]
+        name: String,
+        #[prost(string, tag = "2")]
+        description: String,
+        #[prost(string, tag = "3")]
+        parameters_json: String,
+        #[prost(bool, tag = "4")]
+        strict: bool,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeResponsePb {
+        #[prost(oneof = "bridge_response_pb::Payload", tags = "1, 2")]
+        payload: Option<bridge_response_pb::Payload>,
+    }
+
+    mod bridge_response_pb {
+        use prost::Oneof;
+
+        #[derive(Clone, PartialEq, Oneof)]
+        pub enum Payload {
+            #[prost(message, tag = "1")]
+            Error(super::BridgeErrorPayloadPb),
+            #[prost(message, tag = "2")]
+            Completion(super::BridgeCompletionPayloadPb),
+        }
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeErrorPayloadPb {
+        #[prost(string, tag = "1")]
+        message: String,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeCompletionPayloadPb {
+        #[prost(message, repeated, tag = "1")]
+        choices: Vec<BridgeChoicePb>,
+        #[prost(message, optional, tag = "2")]
+        usage: Option<BridgeUsagePb>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeChoicePb {
+        #[prost(message, optional, tag = "1")]
+        message: Option<BridgeAssistantMessagePb>,
+        #[prost(string, optional, tag = "2")]
+        finish_reason: Option<String>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeAssistantMessagePb {
+        #[prost(string, optional, tag = "1")]
+        content: Option<String>,
+        #[prost(message, repeated, tag = "2")]
+        tool_calls: Vec<BridgeToolCallPb>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeToolCallPb {
+        #[prost(string, tag = "1")]
+        id: String,
+        #[prost(string, tag = "2")]
+        call_type: String,
+        #[prost(message, optional, tag = "3")]
+        function: Option<BridgeToolFunctionPb>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeToolFunctionPb {
+        #[prost(string, tag = "1")]
+        name: String,
+        #[prost(string, tag = "2")]
+        arguments: String,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct BridgeUsagePb {
+        #[prost(uint32, tag = "1")]
+        prompt_tokens: u32,
+        #[prost(uint32, tag = "2")]
+        completion_tokens: u32,
+    }
+
+    pub fn encode_request(request: &BridgeRequest) -> Result<Vec<u8>> {
+        let pb = BridgeRequestPb {
+            model: request.model.clone(),
+            messages_json: request
+                .messages
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<Result<Vec<String>, serde_json::Error>>()?,
+            tools: request
+                .tools
+                .iter()
+                .map(|tool| BridgeRequestToolPb {
+                    tool_type: tool.tool_type.clone(),
+                    function: Some(BridgeRequestFunctionPb {
+                        name: tool.function.name.clone(),
+                        description: tool.function.description.clone(),
+                        parameters_json: tool.function.parameters.to_string(),
+                        strict: tool.function.strict,
+                    }),
+                })
+                .collect(),
+        };
+        Ok(pb.encode_to_vec())
+    }
+
+    pub fn decode_response(raw: &[u8]) -> Result<BridgeResponse> {
+        let pb = BridgeResponsePb::decode(raw).context("invalid response protobuf")?;
+        let payload = pb
+            .payload
+            .ok_or_else(|| anyhow!("bridge protobuf response missing payload"))?;
+
+        let payload = match payload {
+            bridge_response_pb::Payload::Error(err) => {
+                BridgeResponsePayload::Error(BridgeErrorPayload {
+                    error: BridgeErrorBody::Message {
+                        message: err.message,
+                    },
+                })
+            },
+            bridge_response_pb::Payload::Completion(done) => {
+                let choices = done
+                    .choices
+                    .into_iter()
+                    .map(|choice| {
+                        let message = choice
+                            .message
+                            .ok_or_else(|| anyhow!("protobuf completion missing message"))?;
+                        let tool_calls = message
+                            .tool_calls
+                            .into_iter()
+                            .map(|tool| {
+                                let function = tool.function.ok_or_else(|| {
+                                    anyhow!("protobuf tool call missing function")
+                                })?;
+                                Ok(BridgeToolCall {
+                                    id: tool.id,
+                                    call_type: tool.call_type,
+                                    function: BridgeToolCallFunction {
+                                        name: function.name,
+                                        arguments: function.arguments,
+                                    },
+                                })
+                            })
+                            .collect::<Result<Vec<BridgeToolCall>>>()?;
+
+                        Ok(BridgeChoice {
+                            message: BridgeAssistantMessage {
+                                content: message.content,
+                                tool_calls,
+                            },
+                            finish_reason: choice.finish_reason,
+                        })
+                    })
+                    .collect::<Result<Vec<BridgeChoice>>>()?;
+
+                let usage = done.usage.unwrap_or(BridgeUsagePb {
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                });
+
+                BridgeResponsePayload::Completion(BridgeCompletionPayload {
+                    choices,
+                    usage: BridgeUsage {
+                        prompt_tokens: usage.prompt_tokens,
+                        completion_tokens: usage.completion_tokens,
+                    },
+                })
+            },
+        };
+
+        Ok(BridgeResponse { payload })
+    }
+
+    #[test]
+    fn protobuf_encode_decode_smoke() {
+        let request = BridgeRequest {
+            model: "gpt-5.2".to_string(),
+            messages: vec![serde_json::json!({"role":"user","content":"hello"})],
+            tools: vec![BridgeRequestTool {
+                tool_type: "function".to_string(),
+                function: BridgeRequestFunction {
+                    name: "echo".to_string(),
+                    description: "Echo input".to_string(),
+                    parameters: serde_json::json!({"type":"object"}),
+                    strict: false,
+                },
+            }],
+        };
+        let encoded = encode_request(&request).expect("request should encode");
+        assert!(!encoded.is_empty());
+
+        let response_pb = BridgeResponsePb {
+            payload: Some(bridge_response_pb::Payload::Error(BridgeErrorPayloadPb {
+                message: "upstream unavailable".to_string(),
+            })),
+        };
+        let decoded =
+            decode_response(&response_pb.encode_to_vec()).expect("response should decode");
+        match decoded.payload {
+            BridgeResponsePayload::Error(err) => match err.error {
+                BridgeErrorBody::Message { message } => {
+                    assert_eq!(message, "upstream unavailable");
+                },
+                _ => panic!("expected message error body"),
+            },
+            BridgeResponsePayload::Completion(_) => panic!("expected error response"),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -321,8 +599,8 @@ mod tests {
     use super::{
         BridgeAssistantMessage, BridgeChoice, BridgeCompletionPayload, BridgeErrorBody,
         BridgeErrorPayload, BridgeProvider, BridgeRequest, BridgeResponse, BridgeResponsePayload,
-        BridgeToolCall, BridgeToolCallFunction, BridgeTransport, BridgeUsage,
-        error_message_from_payload, normalize_socket_addr,
+        BridgeToolCall, BridgeToolCallFunction, BridgeTransport, BridgeUsage, BridgeWireCodec,
+        error_message_from_payload, parse_endpoint,
     };
     use crate::model::{ChatMessage, LlmProvider, StreamEvent, UserContent};
 
@@ -391,21 +669,53 @@ mod tests {
     }
 
     #[test]
-    fn normalize_socket_addr_supports_scheme_and_trim() {
+    fn parse_endpoint_supports_supported_schemes() {
         assert_eq!(
-            normalize_socket_addr(" packet://127.0.0.1:7333 ").unwrap(),
-            "127.0.0.1:7333"
+            parse_endpoint("packet://127.0.0.1:7333").unwrap(),
+            (BridgeWireCodec::Json, "127.0.0.1:7333".to_string())
         );
         assert_eq!(
-            normalize_socket_addr("127.0.0.1:7333").unwrap(),
-            "127.0.0.1:7333"
+            parse_endpoint("packet+json://127.0.0.1:7333").unwrap(),
+            (BridgeWireCodec::Json, "127.0.0.1:7333".to_string())
         );
     }
 
     #[test]
-    fn normalize_socket_addr_rejects_empty() {
-        let err = normalize_socket_addr("   ").unwrap_err();
+    fn parse_endpoint_rejects_empty() {
+        let err = parse_endpoint("").unwrap_err();
         assert!(err.to_string().contains("cannot be empty"));
+    }
+
+    #[test]
+    fn parse_endpoint_rejects_non_packet_scheme() {
+        let err = parse_endpoint("127.0.0.1:7333").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported bridge endpoint scheme")
+        );
+    }
+
+    #[cfg(feature = "provider-bridge-protobuf")]
+    #[test]
+    fn parse_endpoint_supports_protobuf_scheme() {
+        assert_eq!(
+            parse_endpoint("packet+protobuf://127.0.0.1:7333").unwrap(),
+            (BridgeWireCodec::Protobuf, "127.0.0.1:7333".to_string())
+        );
+        assert_eq!(
+            parse_endpoint("packet+proto://127.0.0.1:7333").unwrap(),
+            (BridgeWireCodec::Protobuf, "127.0.0.1:7333".to_string())
+        );
+    }
+
+    #[cfg(not(feature = "provider-bridge-protobuf"))]
+    #[test]
+    fn parse_endpoint_rejects_protobuf_scheme_when_disabled() {
+        let err = parse_endpoint("packet+protobuf://127.0.0.1:7333").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("protobuf bridge codec is not enabled")
+        );
     }
 
     #[test]

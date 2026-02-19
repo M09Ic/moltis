@@ -1,38 +1,10 @@
-use std::{fmt, net::SocketAddr};
+use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpListener,
-};
+use tokio::net::TcpListener;
 
-pub trait BridgeChannel: AsyncRead + AsyncWrite + Send + Unpin {}
-
-impl<T> BridgeChannel for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
-
-pub type BoxBridgeChannel = Box<dyn BridgeChannel>;
-
-#[derive(Debug, Clone)]
-pub struct PeerLabel(String);
-
-impl PeerLabel {
-    #[must_use]
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-}
-
-impl fmt::Display for PeerLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-#[async_trait]
-pub trait BridgeAcceptor: Send {
-    async fn accept(&mut self) -> Result<(BoxBridgeChannel, PeerLabel)>;
-}
+use super::{BoxBridgeChannel, BridgeAcceptor, PeerLabel};
 
 pub struct TcpBridgeAcceptor {
     listener: TcpListener,
@@ -67,7 +39,8 @@ mod tests {
         net::TcpStream,
     };
 
-    use super::{BridgeAcceptor, TcpBridgeAcceptor};
+    use super::TcpBridgeAcceptor;
+    use crate::transport::BridgeAcceptor;
 
     #[tokio::test]
     async fn tcp_acceptor_accepts_connection() {
