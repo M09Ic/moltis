@@ -1,4 +1,4 @@
-use std::pin::Pin;
+use std::{pin::Pin, sync::Arc};
 
 use {
     anyhow::{Result, anyhow, bail},
@@ -19,49 +19,26 @@ const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
 const PACKET_SCHEME: &str = "packet://";
 const STREAMING_NOT_IMPLEMENTED: &str = "bridge streaming is not implemented";
 
-#[derive(Debug, Clone)]
-pub struct BridgeProvider {
-    endpoint: String,
-    model_id: String,
-    provider_name: String,
+#[async_trait]
+pub trait BridgeTransport: Send + Sync {
+    async fn request(
+        &self,
+        endpoint: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value>;
 }
 
-impl BridgeProvider {
-    #[must_use]
-    pub fn new_with_name(endpoint: String, model_id: String, provider_name: String) -> Self {
-        Self {
-            endpoint,
-            model_id,
-            provider_name,
-        }
-    }
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TcpBridgeTransport;
 
-    fn socket_addr(&self) -> Result<String> {
-        normalize_socket_addr(&self.endpoint)
-    }
-
-    fn request_payload(
+#[async_trait]
+impl BridgeTransport for TcpBridgeTransport {
+    async fn request(
         &self,
-        messages: &[ChatMessage],
-        tools: &[serde_json::Value],
-    ) -> serde_json::Value {
-        let mut body = serde_json::json!({
-            "model": self.model_id,
-            "messages": messages
-                .iter()
-                .map(ChatMessage::to_openai_value)
-                .collect::<Vec<_>>(),
-        });
-
-        if !tools.is_empty() {
-            body["tools"] = serde_json::Value::Array(to_openai_tools(tools));
-        }
-
-        body
-    }
-
-    async fn send_packet_request(&self, payload: &serde_json::Value) -> Result<serde_json::Value> {
-        let socket_addr = self.socket_addr()?;
+        endpoint: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let socket_addr = normalize_socket_addr(endpoint)?;
         let mut stream = TcpStream::connect(&socket_addr)
             .await
             .map_err(|err| anyhow!("failed to connect bridge endpoint {socket_addr}: {err}"))?;
@@ -88,6 +65,61 @@ impl BridgeProvider {
         let mut response = vec![0u8; response_len];
         stream.read_exact(&mut response).await?;
         Ok(serde_json::from_slice(&response)?)
+    }
+}
+
+#[derive(Clone)]
+pub struct BridgeProvider {
+    endpoint: String,
+    model_id: String,
+    provider_name: String,
+    transport: Arc<dyn BridgeTransport>,
+}
+
+impl BridgeProvider {
+    #[must_use]
+    pub fn new_with_name(endpoint: String, model_id: String, provider_name: String) -> Self {
+        Self::new_with_transport(
+            endpoint,
+            model_id,
+            provider_name,
+            Arc::new(TcpBridgeTransport),
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_transport(
+        endpoint: String,
+        model_id: String,
+        provider_name: String,
+        transport: Arc<dyn BridgeTransport>,
+    ) -> Self {
+        Self {
+            endpoint,
+            model_id,
+            provider_name,
+            transport,
+        }
+    }
+
+    fn request_payload(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": self.model_id,
+            "messages": messages
+                .iter()
+                .map(ChatMessage::to_openai_value)
+                .collect::<Vec<_>>(),
+        });
+
+        if !tools.is_empty() {
+            body["tools"] = serde_json::Value::Array(to_openai_tools(tools));
+        }
+
+        body
     }
 }
 
@@ -127,14 +159,37 @@ fn error_message_from_payload(payload: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
     use tokio_stream::StreamExt;
 
-    use super::{BridgeProvider, error_message_from_payload, normalize_socket_addr};
+    use super::{
+        BridgeProvider, BridgeTransport, error_message_from_payload, normalize_socket_addr,
+    };
     use crate::model::{ChatMessage, LlmProvider, StreamEvent, UserContent};
+
+    #[derive(Clone)]
+    struct StaticTransport {
+        response: serde_json::Value,
+        seen_payloads: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait]
+    impl BridgeTransport for StaticTransport {
+        async fn request(
+            &self,
+            _endpoint: &str,
+            payload: &serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.seen_payloads.lock().unwrap().push(payload.clone());
+            Ok(self.response.clone())
+        }
+    }
 
     async fn serve_once(
         response: serde_json::Value,
@@ -301,6 +356,43 @@ mod tests {
             StreamEvent::Error(msg) if msg.contains("not implemented")
         ));
     }
+
+    #[tokio::test]
+    async fn complete_supports_custom_transport() {
+        let seen_payloads = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(StaticTransport {
+            response: serde_json::json!({
+                "payload": {
+                    "choices": [{
+                        "message": { "content": "transport-ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 2,
+                        "completion_tokens": 1
+                    }
+                }
+            }),
+            seen_payloads: Arc::clone(&seen_payloads),
+        });
+
+        let provider = BridgeProvider::new_with_transport(
+            "custom://channel".to_string(),
+            "gpt-5.2".to_string(),
+            "bridge".to_string(),
+            transport,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let completion = provider.complete(&messages, &[]).await.unwrap();
+
+        assert_eq!(completion.text.as_deref(), Some("transport-ok"));
+        assert_eq!(completion.usage.input_tokens, 2);
+        assert_eq!(completion.usage.output_tokens, 1);
+
+        let seen = seen_payloads.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["model"], "gpt-5.2");
+    }
 }
 
 #[async_trait]
@@ -319,7 +411,7 @@ impl LlmProvider for BridgeProvider {
         tools: &[serde_json::Value],
     ) -> Result<CompletionResponse> {
         let body = self.request_payload(messages, tools);
-        let raw = self.send_packet_request(&body).await?;
+        let raw = self.transport.request(&self.endpoint, &body).await?;
         let payload = raw
             .get("payload")
             .cloned()

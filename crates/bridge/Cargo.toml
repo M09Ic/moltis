@@ -5,6 +5,7 @@ version.workspace = true
 
 [dependencies]
 anyhow             = { workspace = true }
+async-trait        = { workspace = true }
 moltis-agents      = { default-features = false, features = ["provider-openai"], path = "../agents" }
 moltis-config      = { workspace = true }
 serde              = { features = ["derive"], workspace = true }
@@ -13,7 +14,6 @@ tokio              = { workspace = true }
 tracing            = { workspace = true }
 
 [dev-dependencies]
-async-trait  = { workspace = true }
 tokio-stream = { workspace = true }
 
 [lints]

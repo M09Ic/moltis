@@ -1,13 +1,10 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
 
-pub async fn read_packet(stream: &mut TcpStream) -> Result<Vec<u8>> {
+pub async fn read_packet(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
@@ -27,7 +24,10 @@ pub async fn read_packet(stream: &mut TcpStream) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
-pub async fn write_packet_json(stream: &mut TcpStream, payload: &Value) -> Result<()> {
+pub async fn write_packet_json(
+    stream: &mut (impl AsyncWrite + Unpin),
+    payload: &Value,
+) -> Result<()> {
     let encoded = serde_json::to_vec(payload)?;
     if encoded.is_empty() || encoded.len() > MAX_PACKET_BYTES {
         bail!("response payload size out of range: {}", encoded.len());
