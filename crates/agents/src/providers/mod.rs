@@ -1,4 +1,10 @@
+#[cfg(feature = "provider-anthropic")]
 pub mod anthropic;
+#[cfg(feature = "provider-bridge")]
+pub mod bridge;
+#[cfg(feature = "provider-ollama")]
+pub mod ollama;
+#[cfg(feature = "provider-openai")]
 pub mod openai;
 pub mod openai_compat;
 
@@ -187,15 +193,18 @@ fn merge_discovered_with_fallback_catalog(
         .collect()
 }
 
-fn normalize_ollama_api_base_url(base_url: &str) -> String {
-    let trimmed = base_url.trim_end_matches('/');
-    trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
-}
-
 /// Parse `Retry-After` header as milliseconds.
 ///
 /// `Retry-After` may be either delta-seconds or an HTTP date. We currently
 /// consume delta-seconds, which is what providers typically return for 429.
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-openai-codex",
+    feature = "provider-github-copilot",
+    feature = "provider-kimi-code",
+    feature = "local-llm"
+))]
 pub(crate) fn retry_after_ms_from_headers(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?;
     let text = value.to_str().ok()?.trim();
@@ -204,66 +213,19 @@ pub(crate) fn retry_after_ms_from_headers(headers: &reqwest::header::HeaderMap) 
 }
 
 /// Attach an explicit retry hint marker consumable by runner retry logic.
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-openai-codex",
+    feature = "provider-github-copilot",
+    feature = "provider-kimi-code",
+    feature = "local-llm"
+))]
 pub(crate) fn with_retry_after_marker(base: String, retry_after_ms: Option<u64>) -> String {
     match retry_after_ms {
         Some(ms) => format!("{base} (retry_after_ms={ms})"),
         None => base,
     }
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct OllamaTagEntry {
-    name: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct OllamaTagsPayload {
-    #[serde(default)]
-    models: Vec<OllamaTagEntry>,
-}
-
-async fn discover_ollama_models_from_api(base_url: String) -> anyhow::Result<Vec<DiscoveredModel>> {
-    let api_base = normalize_ollama_api_base_url(&base_url);
-    let endpoint = format!("{}/api/tags", api_base.trim_end_matches('/'));
-    let response = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()?
-        .get(&endpoint)
-        .send()
-        .await?;
-
-    let status = response.status();
-    if !status.is_success() {
-        anyhow::bail!("ollama model discovery failed HTTP {status}");
-    }
-
-    let payload: OllamaTagsPayload = response.json().await?;
-    let mut models: Vec<DiscoveredModel> = payload
-        .models
-        .into_iter()
-        .map(|entry| entry.name.trim().to_string())
-        .filter(|model| !model.is_empty())
-        .map(|model| DiscoveredModel::new(model.clone(), model))
-        .collect();
-    models.sort_by(|left, right| left.id.cmp(&right.id));
-    models.dedup_by(|left, right| left.id == right.id);
-    Ok(models)
-}
-
-fn discover_ollama_models(base_url: &str) -> anyhow::Result<Vec<DiscoveredModel>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let base_url = base_url.to_string();
-    std::thread::spawn(move || {
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(anyhow::Error::from)
-            .and_then(|rt| rt.block_on(discover_ollama_models_from_api(base_url)));
-        let _ = tx.send(result);
-    });
-
-    rx.recv()
-        .map_err(|err| anyhow::anyhow!("ollama model discovery worker failed: {err}"))?
 }
 
 struct RegistryModelProvider {
@@ -652,6 +614,11 @@ const OPENAI_COMPAT_PROVIDERS: &[OpenAiCompatDef] = &[
     },
 ];
 
+#[cfg(feature = "provider-bridge")]
+const BRIDGE_DEFAULT_MODEL: &str = "gpt-5.2";
+#[cfg(feature = "provider-bridge")]
+const BRIDGE_DEFAULT_ENDPOINT: &str = "packet://127.0.0.1:7331";
+
 #[cfg(any(feature = "provider-openai-codex", feature = "provider-github-copilot"))]
 trait DynamicModelDiscovery {
     fn provider_name(&self) -> &'static str;
@@ -961,9 +928,19 @@ impl ProviderRegistry {
         let mut reg = Self::empty();
 
         // Built-in providers first: they support tool calling.
+        #[cfg(any(feature = "provider-openai", feature = "provider-anthropic"))]
         reg.register_builtin_providers(config, env_overrides);
-        reg.register_openai_compatible_providers(config, env_overrides);
-        reg.register_custom_providers(config);
+
+        #[cfg(feature = "provider-openai")]
+        {
+            reg.register_openai_compatible_providers(config, env_overrides);
+            reg.register_custom_providers(config);
+        }
+
+        #[cfg(feature = "provider-bridge")]
+        {
+            reg.register_bridge_providers(config, env_overrides);
+        }
 
         #[cfg(feature = "provider-async-openai")]
         {
@@ -1334,12 +1311,14 @@ impl ProviderRegistry {
         }
     }
 
+    #[cfg(any(feature = "provider-openai", feature = "provider-anthropic"))]
     fn register_builtin_providers(
         &mut self,
         config: &ProvidersConfig,
         env_overrides: &HashMap<String, String>,
     ) {
         // Anthropic — register all known Claude models when API key is available.
+        #[cfg(feature = "provider-anthropic")]
         if config.is_enabled("anthropic")
             && let Some(key) =
                 resolve_api_key(config, "anthropic", "ANTHROPIC_API_KEY", env_overrides)
@@ -1389,6 +1368,7 @@ impl ProviderRegistry {
         }
 
         // OpenAI — register all known OpenAI models when API key is available.
+        #[cfg(feature = "provider-openai")]
         if config.is_enabled("openai")
             && let Some(key) = resolve_api_key(config, "openai", "OPENAI_API_KEY", env_overrides)
         {
@@ -1434,6 +1414,7 @@ impl ProviderRegistry {
         }
     }
 
+    #[cfg(feature = "provider-openai")]
     fn register_openai_compatible_providers(
         &mut self,
         config: &ProvidersConfig,
@@ -1442,6 +1423,12 @@ impl ProviderRegistry {
         for def in OPENAI_COMPAT_PROVIDERS {
             if !config.is_enabled(def.config_name) {
                 continue;
+            }
+            if def.config_name == "ollama" {
+                #[cfg(not(feature = "provider-ollama"))]
+                {
+                    continue;
+                }
             }
 
             let key = resolve_api_key(config, def.config_name, def.env_key, env_overrides);
@@ -1491,19 +1478,26 @@ impl ProviderRegistry {
             let discovered =
                 if !skip_discovery && try_fetch && should_fetch_models(config, def.config_name) {
                     if def.config_name == "ollama" {
-                        match discover_ollama_models(&base_url) {
-                            Ok(models) => models,
-                            Err(err) => {
-                                tracing::warn!(
-                                    provider = def.config_name,
-                                    error = %err,
-                                    "failed to fetch live models for provider"
-                                );
-                                def.models
-                                    .iter()
-                                    .map(|(id, name)| DiscoveredModel::new(*id, *name))
-                                    .collect()
-                            },
+                        #[cfg(feature = "provider-ollama")]
+                        {
+                            match ollama::discover_ollama_models(&base_url) {
+                                Ok(models) => models,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        provider = def.config_name,
+                                        error = %err,
+                                        "failed to fetch live models for provider"
+                                    );
+                                    def.models
+                                        .iter()
+                                        .map(|(id, name)| DiscoveredModel::new(*id, *name))
+                                        .collect()
+                                },
+                            }
+                        }
+                        #[cfg(not(feature = "provider-ollama"))]
+                        {
+                            Vec::new()
                         }
                     } else {
                         match openai::live_models(&key, &base_url) {
@@ -1556,8 +1550,57 @@ impl ProviderRegistry {
         }
     }
 
+    #[cfg(feature = "provider-bridge")]
+    fn register_bridge_providers(
+        &mut self,
+        config: &ProvidersConfig,
+        env_overrides: &HashMap<String, String>,
+    ) {
+        if !config.is_enabled("bridge") {
+            return;
+        }
+
+        let entry = config.get("bridge");
+        let preferred = configured_models_for_provider(config, "bridge");
+
+        let endpoint = entry
+            .and_then(|provider_entry| provider_entry.base_url.clone())
+            .or_else(|| env_value(env_overrides, "BRIDGE_ENDPOINT"))
+            .or_else(|| env_value(env_overrides, "BRIDGE_BASE_URL"))
+            .unwrap_or_else(|| BRIDGE_DEFAULT_ENDPOINT.to_string());
+
+        let provider_label = "bridge".to_string();
+
+        let models = if preferred.is_empty() {
+            vec![BRIDGE_DEFAULT_MODEL.to_string()]
+        } else {
+            preferred
+        };
+
+        for model_id in models {
+            if self.has_provider_model(&provider_label, &model_id) {
+                continue;
+            }
+            let provider = Arc::new(bridge::BridgeProvider::new_with_name(
+                endpoint.clone(),
+                model_id.clone(),
+                provider_label.clone(),
+            ));
+            self.register(
+                ModelInfo {
+                    id: model_id.clone(),
+                    provider: provider_label.clone(),
+                    display_name: model_id,
+                    created_at: None,
+                },
+                provider,
+            );
+        }
+    }
+
     /// Register custom OpenAI-compatible providers (names starting with `custom-`).
     /// These are user-added endpoints that may support model discovery via `/v1/models`.
+    #[cfg(feature = "provider-openai")]
     fn register_custom_providers(&mut self, config: &ProvidersConfig) {
         for (name, entry) in &config.providers {
             if !name.starts_with("custom-") || !entry.enabled {
@@ -1756,7 +1799,7 @@ impl ProviderRegistry {
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-openai", feature = "provider-anthropic"))]
 mod tests {
     use super::*;
 
@@ -2012,10 +2055,13 @@ mod tests {
 
     #[test]
     fn merge_discovered_with_fallback_uses_fallback_when_discovered_empty() {
-        let merged = merge_discovered_with_fallback_catalog(Vec::new(), vec![
-            DiscoveredModel::new("fallback-a", "Fallback A"),
-            DiscoveredModel::new("fallback-b", "Fallback B"),
-        ]);
+        let merged = merge_discovered_with_fallback_catalog(
+            Vec::new(),
+            vec![
+                DiscoveredModel::new("fallback-a", "Fallback A"),
+                DiscoveredModel::new("fallback-b", "Fallback B"),
+            ],
+        );
 
         let ids: Vec<&str> = merged.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["fallback-a", "fallback-b"]);
@@ -2175,12 +2221,13 @@ mod tests {
     #[test]
     fn mistral_registers_with_api_key() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("mistral".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "mistral".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test-mistral".into())),
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         // Should have registered Mistral models
@@ -2202,12 +2249,13 @@ mod tests {
     #[test]
     fn cerebras_registers_with_api_key() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("cerebras".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "cerebras".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test-cerebras".into())),
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         let cerebras_models: Vec<_> = reg
@@ -2221,12 +2269,13 @@ mod tests {
     #[test]
     fn minimax_registers_with_api_key() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("minimax".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "minimax".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test-minimax".into())),
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(reg.list_models().iter().any(|m| m.provider == "minimax"));
@@ -2247,12 +2296,13 @@ mod tests {
     #[test]
     fn zai_registers_with_api_key() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("zai".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "zai".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test-zai".into())),
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(reg.list_models().iter().any(|m| m.provider == "zai"));
@@ -2261,12 +2311,13 @@ mod tests {
     #[test]
     fn moonshot_registers_with_api_key() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("moonshot".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "moonshot".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test-moonshot".into())),
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(reg.list_models().iter().any(|m| m.provider == "moonshot"));
@@ -2276,12 +2327,13 @@ mod tests {
     fn openrouter_requires_model_in_config() {
         // OpenRouter has no default models — without configured models it registers nothing.
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("openrouter".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "openrouter".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test-or".into())),
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(!reg.list_models().iter().any(|m| m.provider == "openrouter"));
@@ -2290,13 +2342,14 @@ mod tests {
     #[test]
     fn openrouter_registers_with_model_in_config() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("openrouter".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "openrouter".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test-or".into())),
                 models: vec!["anthropic/claude-3-haiku".into()],
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         let or_models: Vec<_> = reg
@@ -2314,13 +2367,14 @@ mod tests {
     #[test]
     fn openrouter_strips_foreign_namespace_in_config_model_ids() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("openrouter".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "openrouter".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test-or".into())),
                 models: vec!["openai::gpt-5.2".into()],
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(
@@ -2339,27 +2393,50 @@ mod tests {
     fn ollama_registers_without_api_key_env() {
         // Ollama should use a dummy key if no env var is set.
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("ollama".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "ollama".into(),
+            moltis_config::schema::ProviderEntry {
                 models: vec!["llama3".into()],
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(reg.list_models().iter().any(|m| m.provider == "ollama"));
         assert!(reg.get("llama3").is_some());
     }
 
+    #[cfg(feature = "provider-bridge")]
+    #[test]
+    fn bridge_registers_without_api_key() {
+        let mut config = ProvidersConfig::default();
+        config.providers.insert(
+            "bridge".into(),
+            moltis_config::schema::ProviderEntry {
+                base_url: Some("packet://127.0.0.1:7331".into()),
+                models: vec!["gpt-5.2".into()],
+                ..Default::default()
+            },
+        );
+
+        let reg = ProviderRegistry::from_env_with_config(&config);
+        assert!(reg.list_models().iter().any(|m| m.provider == "bridge"));
+        assert!(
+            reg.list_models().iter().any(|m| m.id == "bridge::gpt-5.2"),
+            "bridge provider should register bridge::gpt-5.2"
+        );
+    }
+
     #[test]
     fn venice_requires_model_in_config() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("venice".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "venice".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test-venice".into())),
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(!reg.list_models().iter().any(|m| m.provider == "venice"));
@@ -2368,13 +2445,14 @@ mod tests {
     #[test]
     fn disabled_provider_not_registered() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("mistral".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "mistral".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test".into())),
                 enabled: false,
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(!reg.list_models().iter().any(|m| m.provider == "mistral"));
@@ -2394,13 +2472,14 @@ mod tests {
     #[test]
     fn custom_base_url_from_config() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("mistral".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "mistral".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test".into())),
                 base_url: Some("https://custom.mistral.example.com/v1".into()),
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(reg.list_models().iter().any(|m| m.provider == "mistral"));
@@ -2409,14 +2488,15 @@ mod tests {
     #[test]
     fn provider_models_can_disable_fetch_and_pin_single_model() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("mistral".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "mistral".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test".into())),
                 models: vec!["mistral-small-latest".into()],
                 fetch_models: false,
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         let mistral_models: Vec<_> = reg
@@ -2432,13 +2512,14 @@ mod tests {
     #[test]
     fn provider_models_are_ordered_before_discovered_catalog() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("mistral".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "mistral".into(),
+            moltis_config::schema::ProviderEntry {
                 api_key: Some(secrecy::Secret::new("sk-test".into())),
                 models: vec!["codestral-latest".into()],
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         let mistral_models: Vec<&str> = reg
@@ -2520,11 +2601,12 @@ mod tests {
     fn local_llm_requires_model_in_config() {
         // local-llm is a "bring your own model" provider — without configured models it registers nothing.
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("local".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "local".into(),
+            moltis_config::schema::ProviderEntry {
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(!reg.list_models().iter().any(|m| m.provider == "local-llm"));
@@ -2534,12 +2616,13 @@ mod tests {
     #[test]
     fn local_llm_registers_with_model_in_config() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("local".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "local".into(),
+            moltis_config::schema::ProviderEntry {
                 models: vec!["qwen2.5-coder-7b-q4_k_m".into()],
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         let local_models: Vec<_> = reg
@@ -2555,13 +2638,14 @@ mod tests {
     #[test]
     fn local_llm_disabled_not_registered() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("local".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "local".into(),
+            moltis_config::schema::ProviderEntry {
                 enabled: false,
                 models: vec!["qwen2.5-coder-7b-q4_k_m".into()],
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(!reg.list_models().iter().any(|m| m.provider == "local-llm"));
@@ -2571,12 +2655,13 @@ mod tests {
     #[test]
     fn local_llm_alias_key_registers_model() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("local-llm".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "local-llm".into(),
+            moltis_config::schema::ProviderEntry {
                 models: vec!["qwen2.5-coder-7b-q4_k_m".into()],
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(
@@ -2589,13 +2674,14 @@ mod tests {
     #[test]
     fn local_llm_alias_key_respects_disabled_flag() {
         let mut config = ProvidersConfig::default();
-        config
-            .providers
-            .insert("local-llm".into(), moltis_config::schema::ProviderEntry {
+        config.providers.insert(
+            "local-llm".into(),
+            moltis_config::schema::ProviderEntry {
                 enabled: false,
                 models: vec!["qwen2.5-coder-7b-q4_k_m".into()],
                 ..Default::default()
-            });
+            },
+        );
 
         let reg = ProviderRegistry::from_env_with_config(&config);
         assert!(

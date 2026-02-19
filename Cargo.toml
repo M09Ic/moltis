@@ -4,6 +4,7 @@ members = [
   "crates/auto-reply",
   "crates/benchmarks",
   "crates/browser",
+  "crates/bridge",
   "crates/canvas",
   "crates/channels",
   "crates/cli",
@@ -154,6 +155,7 @@ which                 = "8"
 moltis            = { path = "crates/cli" }
 moltis-agents     = { features = ["provider-github-copilot", "provider-kimi-code", "provider-openai-codex"], path = "crates/agents" }
 moltis-auto-reply = { path = "crates/auto-reply" }
+moltis-bridge     = { path = "crates/bridge" }
 moltis-browser    = { path = "crates/browser" }
 moltis-canvas     = { path = "crates/canvas" }
 moltis-channels   = { path = "crates/channels" }

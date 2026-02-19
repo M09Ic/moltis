@@ -62,6 +62,8 @@ struct Cli {
 enum Commands {
     /// Start the gateway server (default when no subcommand is provided).
     Gateway,
+    /// Start the packet bridge server.
+    Bridge,
     /// Invoke an agent directly.
     Agent {
         #[arg(short, long)]
@@ -378,6 +380,13 @@ async fn main() -> anyhow::Result<()> {
                 tailscale_opts,
             )
             .await
+        },
+        Some(Commands::Bridge) => {
+            let host = cli
+                .bind
+                .unwrap_or_else(|| moltis_bridge::DEFAULT_BIND_HOST.to_string());
+            let port = cli.port.unwrap_or(moltis_bridge::DEFAULT_BIND_PORT);
+            moltis_bridge::run(moltis_bridge::BridgeConfig { host, port }).await
         },
         Some(Commands::Agent { message, .. }) => {
             let result = moltis_agents::runner::run_agent("default", "main", &message).await?;
