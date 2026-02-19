@@ -5,22 +5,105 @@ use moltis_agents::{
     model::{CompletionResponse, LlmProvider, values_to_chat_messages},
     providers::{ProviderRegistry, namespaced_model_id, raw_model_id},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::debug;
 
-#[derive(Debug, Deserialize)]
-struct PacketRequest {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketRequest {
     #[serde(default)]
-    provider: Option<String>,
-    model: String,
+    pub provider: Option<String>,
+    pub model: String,
     #[serde(default)]
-    messages: Vec<Value>,
+    pub messages: Vec<Value>,
     #[serde(default)]
-    tools: Vec<Value>,
+    pub tools: Vec<PacketRequestTool>,
 }
 
-pub async fn process_packet(raw: &[u8], registry: &ProviderRegistry) -> Result<Value> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketRequestTool {
+    #[serde(default)]
+    pub function: Option<PacketRequestFunction>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parameters: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketRequestFunction {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parameters: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PacketResponse {
+    pub payload: PacketPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum PacketPayload {
+    Error(PacketErrorPayload),
+    Completion(PacketCompletionPayload),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PacketErrorPayload {
+    pub error: PacketError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PacketError {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PacketCompletionPayload {
+    pub choices: Vec<PacketChoice>,
+    pub usage: PacketUsage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PacketChoice {
+    pub message: PacketAssistantMessage,
+    pub finish_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PacketAssistantMessage {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<PacketToolCall>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PacketToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: PacketToolFunction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PacketToolFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PacketUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+}
+
+pub async fn process_packet(raw: &[u8], registry: &ProviderRegistry) -> Result<PacketResponse> {
     let request: PacketRequest = serde_json::from_slice(raw).context("invalid request JSON")?;
     if request.messages.is_empty() {
         bail!("request missing messages");
@@ -43,15 +126,15 @@ pub async fn process_packet(raw: &[u8], registry: &ProviderRegistry) -> Result<V
         .await
         .context("upstream provider completion failed")?;
 
-    Ok(completion_to_payload(completion))
+    Ok(completion_to_response(completion))
 }
 
-pub fn error_response(message: String) -> Value {
-    wrap_payload(serde_json::json!({
-        "error": {
-            "message": message,
-        }
-    }))
+pub fn error_response(message: String) -> PacketResponse {
+    PacketResponse {
+        payload: PacketPayload::Error(PacketErrorPayload {
+            error: PacketError { message },
+        }),
+    }
 }
 
 fn resolve_provider_and_model(
@@ -110,23 +193,25 @@ fn resolve_registry_provider(
     })
 }
 
-fn normalize_request_tools(tools: &[Value]) -> Vec<Value> {
+fn normalize_request_tools(tools: &[PacketRequestTool]) -> Vec<Value> {
     tools
         .iter()
         .filter_map(|tool| {
-            let function = tool.get("function").unwrap_or(tool);
-            let name = function.get("name").and_then(Value::as_str)?.trim();
-            if name.is_empty() {
-                return None;
-            }
+            let function = tool.function.as_ref();
+            let name = function
+                .and_then(|f| f.name.as_deref())
+                .or(tool.name.as_deref())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
 
             let description = function
-                .get("description")
-                .and_then(Value::as_str)
+                .and_then(|f| f.description.as_deref())
+                .or(tool.description.as_deref())
                 .unwrap_or("");
+
             let parameters = function
-                .get("parameters")
-                .cloned()
+                .and_then(|f| f.parameters.clone())
+                .or_else(|| tool.parameters.clone())
                 .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
 
             Some(serde_json::json!({
@@ -138,51 +223,41 @@ fn normalize_request_tools(tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn completion_to_payload(completion: CompletionResponse) -> Value {
-    let tool_calls: Vec<Value> = completion
+fn completion_to_response(completion: CompletionResponse) -> PacketResponse {
+    let tool_calls: Vec<PacketToolCall> = completion
         .tool_calls
         .iter()
-        .map(|tool_call| {
-            serde_json::json!({
-                "id": tool_call.id,
-                "type": "function",
-                "function": {
-                    "name": tool_call.name,
-                    "arguments": tool_call.arguments.to_string(),
-                }
-            })
+        .map(|tool_call| PacketToolCall {
+            id: tool_call.id.clone(),
+            call_type: "function".to_string(),
+            function: PacketToolFunction {
+                name: tool_call.name.clone(),
+                arguments: tool_call.arguments.to_string(),
+            },
         })
         .collect();
 
     let finish_reason = if tool_calls.is_empty() {
-        "stop"
+        "stop".to_string()
     } else {
-        "tool_calls"
+        "tool_calls".to_string()
     };
 
-    let mut message = serde_json::json!({
-        "content": completion.text.unwrap_or_default(),
-    });
-    if !tool_calls.is_empty() {
-        message["tool_calls"] = Value::Array(tool_calls);
+    PacketResponse {
+        payload: PacketPayload::Completion(PacketCompletionPayload {
+            choices: vec![PacketChoice {
+                message: PacketAssistantMessage {
+                    content: completion.text.unwrap_or_default(),
+                    tool_calls,
+                },
+                finish_reason,
+            }],
+            usage: PacketUsage {
+                prompt_tokens: completion.usage.input_tokens,
+                completion_tokens: completion.usage.output_tokens,
+            },
+        }),
     }
-
-    wrap_payload(serde_json::json!({
-        "choices": [
-            {
-                "message": message,
-                "finish_reason": finish_reason,
-            }
-        ],
-        "usage": {
-            "prompt_tokens": completion.usage.input_tokens,
-            "completion_tokens": completion.usage.output_tokens,
-        }
-    }))
-}
-
-fn wrap_payload(payload: Value) -> Value {
-    serde_json::json!({ "payload": payload })
 }
 
 #[cfg(test)]
@@ -197,7 +272,10 @@ mod tests {
     };
     use tokio_stream::iter;
 
-    use super::{normalize_request_tools, process_packet, resolve_provider_and_model};
+    use super::{
+        PacketPayload, PacketRequestTool, PacketResponse, normalize_request_tools, process_packet,
+        resolve_provider_and_model,
+    };
 
     struct TestProvider {
         name: String,
@@ -281,26 +359,46 @@ mod tests {
 
     #[test]
     fn normalize_request_tools_accepts_function_and_flat_shape() {
-        let tools = vec![
-            serde_json::json!({
+        let tools: Vec<PacketRequestTool> = serde_json::from_value(serde_json::json!([
+            {
                 "type": "function",
                 "function": {
                     "name": "echo",
                     "description": "Echo input",
                     "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}
                 }
-            }),
-            serde_json::json!({
+            },
+            {
                 "name": "noop",
                 "parameters": {"type": "object", "properties": {}}
-            }),
-            serde_json::json!({"type": "function", "function": {"parameters": {"type": "object"}}}),
-        ];
+            },
+            {
+                "type": "function",
+                "function": {
+                    "parameters": {"type": "object"}
+                }
+            }
+        ]))
+        .unwrap();
 
         let normalized = normalize_request_tools(&tools);
         assert_eq!(normalized.len(), 2);
         assert_eq!(normalized[0]["name"], "echo");
         assert_eq!(normalized[1]["name"], "noop");
+    }
+
+    #[test]
+    fn packet_payload_deserializes_error_variant() {
+        let response: PacketResponse = serde_json::from_value(serde_json::json!({
+            "payload": {
+                "error": {
+                    "message": "upstream unavailable"
+                }
+            }
+        }))
+        .unwrap();
+
+        assert!(matches!(response.payload, PacketPayload::Error(_)));
     }
 
     #[tokio::test]
@@ -338,15 +436,17 @@ mod tests {
             ]
         });
 
-        let payload = process_packet(&serde_json::to_vec(&request).unwrap(), &registry)
+        let response = process_packet(&serde_json::to_vec(&request).unwrap(), &registry)
             .await
             .unwrap();
-        assert_eq!(
-            payload["payload"]["choices"][0]["finish_reason"].as_str(),
-            Some("tool_calls")
-        );
-        assert_eq!(payload["payload"]["usage"]["prompt_tokens"], 11);
-        assert_eq!(payload["payload"]["usage"]["completion_tokens"], 7);
+
+        let completion = match response.payload {
+            PacketPayload::Completion(payload) => payload,
+            PacketPayload::Error(payload) => panic!("unexpected error payload: {payload:?}"),
+        };
+        assert_eq!(completion.choices[0].finish_reason, "tool_calls");
+        assert_eq!(completion.usage.prompt_tokens, 11);
+        assert_eq!(completion.usage.completion_tokens, 7);
 
         let seen = seen_tools.lock().unwrap();
         assert_eq!(seen.len(), 1);

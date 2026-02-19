@@ -7,7 +7,7 @@ use tracing::{error, info, warn};
 use crate::{
     BridgeConfig,
     channel::{BoxBridgeChannel, BridgeAcceptor, TcpBridgeAcceptor},
-    packet_io::{read_packet, write_packet_json},
+    packet_io::{read_packet_bytes, write_packet},
     protocol::{error_response, process_packet},
 };
 
@@ -56,7 +56,7 @@ fn apply_config_dir_override_from_env() {
 }
 
 async fn handle_connection(mut stream: BoxBridgeChannel, state: Arc<AppState>) -> Result<()> {
-    let request_bytes = read_packet(&mut stream).await?;
+    let request_bytes = read_packet_bytes(&mut stream).await?;
     let response_payload = match process_packet(&request_bytes, &state.registry).await {
         Ok(payload) => payload,
         Err(err) => {
@@ -64,6 +64,6 @@ async fn handle_connection(mut stream: BoxBridgeChannel, state: Arc<AppState>) -
             error_response(format!("{err:#}"))
         },
     };
-    write_packet_json(&mut stream, &response_payload).await?;
+    write_packet(&mut stream, &response_payload).await?;
     Ok(())
 }

@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
 
-pub async fn read_packet(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+pub async fn read_packet_bytes(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
@@ -24,10 +24,18 @@ pub async fn read_packet(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8
     Ok(payload)
 }
 
-pub async fn write_packet_json(
-    stream: &mut (impl AsyncWrite + Unpin),
-    payload: &Value,
-) -> Result<()> {
+pub async fn read_packet<T>(stream: &mut (impl AsyncRead + Unpin)) -> Result<T>
+where
+    T: DeserializeOwned,
+{
+    let raw = read_packet_bytes(stream).await?;
+    serde_json::from_slice(&raw).context("failed to deserialize packet payload")
+}
+
+pub async fn write_packet<T>(stream: &mut (impl AsyncWrite + Unpin), payload: &T) -> Result<()>
+where
+    T: Serialize,
+{
     let encoded = serde_json::to_vec(payload)?;
     if encoded.is_empty() || encoded.len() > MAX_PACKET_BYTES {
         bail!("response payload size out of range: {}", encoded.len());
@@ -42,12 +50,18 @@ pub async fn write_packet_json(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use serde::{Deserialize, Serialize};
     use tokio::{
         io::AsyncWriteExt,
         net::{TcpListener, TcpStream},
     };
 
-    use super::{MAX_PACKET_BYTES, read_packet, write_packet_json};
+    use super::{MAX_PACKET_BYTES, read_packet, read_packet_bytes, write_packet};
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    struct TestPacket {
+        ok: bool,
+    }
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -62,20 +76,15 @@ mod tests {
     #[tokio::test]
     async fn packet_read_write_roundtrip() {
         let (mut client, mut server) = tcp_pair().await;
-        let payload = serde_json::json!({
-            "payload": {
-                "ok": true
-            }
-        });
+        let payload = TestPacket { ok: true };
 
         let writer = tokio::spawn(async move {
-            write_packet_json(&mut client, &payload).await.unwrap();
+            write_packet(&mut client, &payload).await.unwrap();
         });
 
-        let raw = read_packet(&mut server).await.unwrap();
+        let decoded: TestPacket = read_packet(&mut server).await.unwrap();
         writer.await.unwrap();
-        let decoded: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(decoded["payload"]["ok"], true);
+        assert_eq!(decoded, TestPacket { ok: true });
     }
 
     #[tokio::test]
@@ -83,7 +92,7 @@ mod tests {
         let (mut client, mut server) = tcp_pair().await;
         client.write_all(&0u32.to_be_bytes()).await.unwrap();
 
-        let err = read_packet(&mut server).await.unwrap_err();
+        let err = read_packet_bytes(&mut server).await.unwrap_err();
         assert!(err.to_string().contains("invalid frame size"));
     }
 
@@ -93,7 +102,7 @@ mod tests {
         let oversized = (MAX_PACKET_BYTES + 1) as u32;
         client.write_all(&oversized.to_be_bytes()).await.unwrap();
 
-        let err = read_packet(&mut server).await.unwrap_err();
+        let err = read_packet_bytes(&mut server).await.unwrap_err();
         assert!(err.to_string().contains("invalid frame size"));
     }
 }
