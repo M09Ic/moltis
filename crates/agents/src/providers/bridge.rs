@@ -3,12 +3,12 @@ use std::{pin::Pin, sync::Arc};
 use {
     anyhow::{Result, anyhow, bail},
     async_trait::async_trait,
+    futures::{Stream, stream::iter},
     serde::{Deserialize, Serialize},
     tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     },
-    tokio_stream::{Stream, iter},
 };
 
 use super::openai_compat::to_openai_tools;

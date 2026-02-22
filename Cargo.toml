@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/agent-min",
   "crates/agents",
   "crates/auto-reply",
   "crates/benchmarks",
@@ -40,10 +41,10 @@ expect_used = "deny"
 unwrap_used = "deny"
 
 [workspace.package]
-edition      = "2024"
+edition      = "2021"
 license      = "MIT"
 repository   = "https://github.com/moltis-org/moltis"
-rust-version = "1.91"
+rust-version = "1.74"
 version      = "0.9.0"
 
 [workspace.dependencies]
@@ -136,6 +137,7 @@ metrics-tracing-context     = "0.16"
 image          = { default-features = false, features = ["jpeg", "png", "webp"], version = "0.25" }
 ipnet          = "2"
 pulldown-cmark = { default-features = false, version = "0.12" }
+prost          = "0.13"
 # Filesystem / archiving
 chrono                = "0.4"
 chrono-tz             = { features = ["serde"], version = "0.10" }

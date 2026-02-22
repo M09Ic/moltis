@@ -1,5 +1,5 @@
 [package]
-edition.workspace = true
+edition = "2021"
 name              = "moltis-common"
 version.workspace = true
 

@@ -1,7 +1,8 @@
 use std::pin::Pin;
 
-use {async_trait::async_trait, tokio_stream::Stream};
+use {async_trait::async_trait, futures::Stream};
 
+#[cfg(feature = "full")]
 use crate::multimodal::parse_data_uri;
 
 // ── Typed chat messages ─────────────────────────────────────────────────────
@@ -209,12 +210,19 @@ pub fn values_to_chat_messages(values: &[serde_json::Value]) -> Vec<ChatMessage>
                                     Some(ContentPart::Text(text))
                                 },
                                 "image_url" => {
-                                    let url = block["image_url"]["url"].as_str()?;
-                                    let (media_type, data) = parse_data_uri(url)?;
-                                    Some(ContentPart::Image {
-                                        media_type: media_type.to_string(),
-                                        data: data.to_string(),
-                                    })
+                                    #[cfg(feature = "full")]
+                                    {
+                                        let url = block["image_url"]["url"].as_str()?;
+                                        let (media_type, data) = parse_data_uri(url)?;
+                                        Some(ContentPart::Image {
+                                            media_type: media_type.to_string(),
+                                            data: data.to_string(),
+                                        })
+                                    }
+                                    #[cfg(not(feature = "full"))]
+                                    {
+                                        None
+                                    }
                                 },
                                 _ => None,
                             }
@@ -479,11 +487,14 @@ mod tests {
 
     #[test]
     fn to_openai_assistant_with_tools() {
-        let msg = ChatMessage::assistant_with_tools(Some("thinking".into()), vec![ToolCall {
-            id: "call_1".into(),
-            name: "exec".into(),
-            arguments: serde_json::json!({"cmd": "ls"}),
-        }]);
+        let msg = ChatMessage::assistant_with_tools(
+            Some("thinking".into()),
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "exec".into(),
+                arguments: serde_json::json!({"cmd": "ls"}),
+            }],
+        );
         let val = msg.to_openai_value();
         assert_eq!(val["role"], "assistant");
         assert_eq!(val["content"], "thinking");

@@ -1,18 +1,24 @@
 [package]
-edition.workspace = true
+edition = "2021"
 name              = "moltis-agents"
 version.workspace = true
 
 [features]
-default                 = ["metrics", "skills-install", "provider-openai", "provider-ollama", "provider-anthropic", "provider-async-openai", "provider-genai"]
+default                 = ["full", "metrics", "skills-install", "provider-openai", "provider-ollama", "provider-anthropic", "provider-async-openai", "provider-genai"]
+# full enables all heavyweight optional crates needed by the complete moltis app
+full                    = ["config", "sessions", "skills", "dep:secrecy", "dep:tokio-stream"]
+config                  = ["dep:moltis-config"]
+sessions                = ["dep:moltis-sessions"]
+skills                  = ["dep:moltis-skills"]
 local-llm               = ["dep:directories", "dep:encoding_rs", "dep:llama-cpp-2", "dep:reqwest", "dep:sysinfo"]
 local-llm-cuda          = ["llama-cpp-2/cuda", "local-llm"]
 local-llm-metal         = ["llama-cpp-2/metal", "local-llm"]
 metrics                 = ["dep:moltis-metrics"]
-skills-install          = ["moltis-skills/install"]
+skills-install          = ["skills", "moltis-skills/install"]
 provider-anthropic      = ["dep:reqwest"]
 provider-async-openai   = ["dep:async-openai"]
 provider-bridge         = []
+provider-bridge-protobuf = ["provider-bridge", "dep:prost"]
 provider-genai          = ["dep:genai"]
 provider-github-copilot = ["dep:reqwest", "dep:moltis-oauth"]
 provider-kimi-code      = ["dep:reqwest", "dep:moltis-oauth"]
@@ -26,16 +32,17 @@ async-stream    = { workspace = true }
 async-trait     = { workspace = true }
 futures         = { workspace = true }
 moltis-common   = { workspace = true }
-moltis-config   = { workspace = true }
-moltis-sessions = { workspace = true }
-moltis-skills   = { default-features = false, path = "../skills" }
+moltis-config   = { optional = true, workspace = true }
+moltis-sessions = { optional = true, workspace = true }
+moltis-skills   = { optional = true, default-features = false, path = "../skills" }
+prost           = { optional = true, workspace = true }
 reqwest         = { optional = true, workspace = true }
-secrecy         = { workspace = true }
+secrecy         = { optional = true, workspace = true }
 serde           = { workspace = true }
 serde_json      = { workspace = true }
 thiserror       = { workspace = true }
 tokio           = { workspace = true }
-tokio-stream    = { workspace = true }
+tokio-stream    = { optional = true, workspace = true }
 tracing         = { workspace = true }
 uuid            = { workspace = true }
 

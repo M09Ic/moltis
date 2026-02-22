@@ -22,6 +22,7 @@ use futures::StreamExt;
 /// Fallback loop limit when config is missing or invalid.
 const DEFAULT_AGENT_MAX_ITERATIONS: usize = 25;
 
+#[cfg(feature = "config")]
 fn resolve_agent_max_iterations(configured: usize) -> usize {
     if configured == 0 {
         warn!(
@@ -750,9 +751,13 @@ pub async fn run_agent_loop_with_context(
     hook_registry: Option<Arc<HookRegistry>>,
 ) -> Result<AgentRunResult, AgentRunError> {
     let native_tools = provider.supports_tools();
-    let config = moltis_config::discover_and_load();
-    let max_tool_result_bytes = config.tools.max_tool_result_bytes;
-    let max_iterations = resolve_agent_max_iterations(config.tools.agent_max_iterations);
+    #[cfg(feature = "config")]
+    let (max_tool_result_bytes, max_iterations) = {
+        let config = moltis_config::discover_and_load();
+        (config.tools.max_tool_result_bytes, resolve_agent_max_iterations(config.tools.agent_max_iterations))
+    };
+    #[cfg(not(feature = "config"))]
+    let (max_tool_result_bytes, max_iterations) = (100_000usize, DEFAULT_AGENT_MAX_ITERATIONS);
     let tool_schemas = tools.list_schemas();
 
     let is_multimodal = matches!(user_content, UserContent::Multimodal(_));
@@ -778,10 +783,11 @@ pub async fn run_agent_loop_with_context(
     let explicit_shell_command = explicit_shell_command_from_user_content(user_content);
 
     // Only send tool schemas to providers that support them natively.
+    let empty_schemas: Vec<serde_json::Value> = vec![];
     let schemas_for_api = if native_tools {
         &tool_schemas
     } else {
-        &vec![]
+        &empty_schemas
     };
 
     // Extract session key once for hook payloads.
@@ -1223,9 +1229,16 @@ pub async fn run_agent_loop_streaming(
     hook_registry: Option<Arc<HookRegistry>>,
 ) -> Result<AgentRunResult, AgentRunError> {
     let native_tools = provider.supports_tools();
-    let config = moltis_config::discover_and_load();
-    let max_tool_result_bytes = config.tools.max_tool_result_bytes;
-    let max_iterations = resolve_agent_max_iterations(config.tools.agent_max_iterations);
+    #[cfg(feature = "config")]
+    let (max_tool_result_bytes, max_iterations) = {
+        let config = moltis_config::discover_and_load();
+        (
+            config.tools.max_tool_result_bytes,
+            resolve_agent_max_iterations(config.tools.agent_max_iterations),
+        )
+    };
+    #[cfg(not(feature = "config"))]
+    let (max_tool_result_bytes, max_iterations) = (100_000usize, DEFAULT_AGENT_MAX_ITERATIONS);
     let tool_schemas = tools.list_schemas();
 
     let is_multimodal = matches!(user_content, UserContent::Multimodal(_));

@@ -431,17 +431,17 @@ impl HookRegistry {
             .disabled_at
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = *disabled_at
-            && at.elapsed() >= self.circuit_breaker_cooldown
-        {
-            drop(disabled_at);
-            entry.stats.disabled.store(false, Ordering::Relaxed);
-            entry.stats.consecutive_failures.store(0, Ordering::Relaxed);
-            info!(
-                handler = entry.handler.name(),
-                "hook circuit breaker reset after cooldown"
-            );
-            return false;
+        if let Some(at) = *disabled_at {
+            if at.elapsed() >= self.circuit_breaker_cooldown {
+                drop(disabled_at);
+                entry.stats.disabled.store(false, Ordering::Relaxed);
+                entry.stats.consecutive_failures.store(0, Ordering::Relaxed);
+                info!(
+                    handler = entry.handler.name(),
+                    "hook circuit breaker reset after cooldown"
+                );
+                return false;
+            }
         }
         true // still disabled
     }
